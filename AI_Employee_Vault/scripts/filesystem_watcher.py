@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""
+File System Watcher for AI Employee (Bronze Tier)
+
+Monitors the Inbox folder for new files and creates action items in Needs_Action.
+This is the "Perception Layer" of the AI Employee architecture.
+
+Usage:
+    python filesystem_watcher.py [--vault-path PATH] [--interval SECONDS]
+"""
+
+import os
+import sys
+import time
+import logging
+import hashlib
+import shutil
+from pathlib import Path
+from datetime import datetime
+from typing import Optional, Set
+from dataclasses import dataclass
+
+# Try to import watchdog, fall back to polling if not available
+try:
+    from watchdog.observers import Observer
+    from watchdog.events import FileSystemEventHandler, FileCreatedEvent, FileModifiedEvent
+    WATCHDOG_AVAILABLE = True
+except ImportError:
+    WATCHDOG_AVAILABLE = False
+    # Define dummy class for when watchdog is not available
+    class FileSystemEventHandler:
+        pass
+    print("Note: watchdog not installed. Using polling mode instead.")
+    print("Install with: pip install watchdog")
+
+
+@dataclass
+class FileEvent:
+    """Represents a file system event"""
+    file_path: Path
+    event_type: str
+    timestamp: datetime
+    content_hash: str
+
+
+class DropFolderHandler:
+    """Handles file drop events and creates action files"""
+    
+    def __init__(self, vault_path: Path):
+        self.vault_path = vault_path
+        self.inbox = vault_path / 'Inbox'
+        self.needs_action = vault_path / 'Needs_Action'
+        self.processed_hashes: Set[str] = set()
+        
+        # Ensure directories exist
+        self.inbox.mkdir(parents=True, exist_ok=True)
+        self.needs_action.mkdir(parents=True, exist_ok=True)
+        
+        # Setup logging
+        self.logger = logging.getLogger('FileSystemWatcher')
+
+    def _get_inbox_files(self) -> Set[Path]:
+        """Get all files in inbox"""
+        inbox = self.vault_path / 'Inbox'
+        if not inbox.exists():
+            return set()
+
+        return {
+            f for f in inbox.iterdir()
+            if f.is_file() and not f.name.startswith('.')
+        }
+
+    def get_file_hash(self, file_path: Path) -> str:
+        """Calculate MD5 hash of file content"""
+        try:
+            with open(file_path, 'rb') as f:
+                return hashlib.md5(f.read()).hexdigest()
+        except Exception as e:
+            self.logger.error(f"Error hashing file {file_path}: {e}")
+            return ""
+    
+    def get_priority(self, content: str, filename: str) -> str:
+        """Determine priority based on content and filename"""
+        urgent_keywords = ['urgent', 'asap', 'emergency', 'help', 'immediate', 'critical']
+        high_keywords = ['invoice', 'payment', 'client', 'deadline', 'meeting']
+        
+        text = (content + filename).lower()
+        
+        if any(kw in text for kw in urgent_keywords):
+            return 'urgent'
+        elif any(kw in text for kw in high_keywords):
+            return 'high'
+        return 'normal'
+    
+    def create_action_file(self, source_path: Path) -> Optional[Path]:
+        """Create an action file in Needs_Action folder"""
+        try:
+            # Calculate hash to avoid duplicates
+            content_hash = self.get_file_hash(source_path)
+            if content_hash in self.processed_hashes:
+                self.logger.debug(f"File already processed: {source_path}")
+                return None
+            
+            # Read file content
+            try:
+                with open(source_path, 'r', encoding='utf-8') as f:
+                    content = f.read()
+            except UnicodeDecodeError:
+                # Binary file, just note it
+                content = "[Binary file - manual review required]"
+            
+            # Determine priority
+            priority = self.get_priority(content, source_path.name)
+            
+            # Create action file
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            action_filename = f"FILE_{timestamp}_{source_path.name}.md"
+            action_path = self.needs_action / action_filename
+            
+            # Generate metadata
+            file_size = source_path.stat().st_size
+            file_type = source_path.suffix.lower()
+            
+            action_content = f'''---
+type: file_drop
+source_file: {source_path.name}
+source_path: {source_path.absolute()}
+received: {datetime.now().isoformat()}
+priority: {priority}
+status: pending
+file_size: {file_size} bytes
+file_type: {file_type}
+content_hash: {content_hash}
+---
+
+# File Drop for Processing
+
+## Source
+- **Original File:** `{source_path.name}`
+- **Received:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+- **Priority:** {priority.upper()}
+
+## Content
+```
+{content[:2000]}{'...' if len(content) > 2000 else ''}
+```
+
+## Suggested Actions
+- [ ] Review file content
+- [ ] Determine required action
+- [ ] Process and move to /Done when complete
+
+## Notes
+<!-- Add any notes or context here -->
+
+---
+*Auto-generated by FileSystem Watcher*
+'''
+            
+            # Write action file
+            with open(action_path, 'w', encoding='utf-8') as f:
+                f.write(action_content)
+            
+            # Mark as processed
+            self.processed_hashes.add(content_hash)
+            
+            self.logger.info(f"Created action file: {action_path.name}")
+            return action_path
+            
+        except Exception as e:
+            self.logger.error(f"Error creating action file: {e}")
+            return None
+
+
+class WatchdogHandler(FileSystemEventHandler):
+    """Watchdog event handler for file system monitoring"""
+    
+    def __init__(self, drop_handler: DropFolderHandler):
+        super().__init__()
+        self.drop_handler = drop_handler
+        self.logger = logging.getLogger('WatchdogHandler')
+    
+    def on_created(self, event):
+        if event.is_directory:
+            return
+        self._process_file(Path(event.src_path))
+    
+    def on_modified(self, event):
+        if event.is_directory:
+            return
+        self._process_file(Path(event.src_path))
+    
+    def _process_file(self, file_path: Path):
+        """Process a file event"""
+        # Only process files in inbox
+        if file_path.parent != self.drop_handler.inbox:
+            return
+        
+        # Skip hidden files and temp files
+        if file_path.name.startswith('.') or file_path.suffix in ['.tmp', '.swp']:
+            return
+        
+        # Small delay to ensure file is fully written
+        time.sleep(0.5)
+        
+        self.logger.info(f"New file detected: {file_path.name}")
+        self.drop_handler.create_action_file(file_path)
+
+
+class FileSystemWatcher:
+    """Main watcher class - supports both watchdog and polling modes"""
+    
+    def __init__(self, vault_path: str, check_interval: int = 5):
+        self.vault_path = Path(vault_path)
+        self.check_interval = check_interval
+        self.drop_handler = DropFolderHandler(self.vault_path)
+        self.running = False
+        
+        # Setup logging
+        log_dir = self.vault_path / 'Logs'
+        log_dir.mkdir(parents=True, exist_ok=True)
+        
+        log_file = log_dir / f'watcher_{datetime.now().strftime("%Y%m%d")}.log'
+        
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+            handlers=[
+                logging.FileHandler(log_file),
+                logging.StreamHandler()
+            ]
+        )
+        self.logger = logging.getLogger('FileSystemWatcher')
+    
+    def _get_inbox_files(self) -> Set[Path]:
+        """Get all files in inbox"""
+        inbox = self.vault_path / 'Inbox'
+        if not inbox.exists():
+            return set()
+        
+        return {
+            f for f in inbox.iterdir() 
+            if f.is_file() and not f.name.startswith('.')
+        }
+    
+    def run_polling(self):
+        """Run in polling mode (fallback when watchdog not available)"""
+        self.logger.info("Starting FileSystem Watcher (POLLING MODE)")
+        self.logger.info(f"Vault path: {self.vault_path.absolute()}")
+        self.logger.info(f"Check interval: {self.check_interval} seconds")
+        self.running = True
+        
+        known_files: Set[Path] = set()
+        
+        try:
+            while self.running:
+                try:
+                    current_files = self._get_inbox_files()
+                    new_files = current_files - known_files
+                    
+                    for file_path in new_files:
+                        self.logger.info(f"New file detected: {file_path.name}")
+                        self.drop_handler.create_action_file(file_path)
+                    
+                    known_files = current_files
+                    
+                except Exception as e:
+                    self.logger.error(f"Error during polling: {e}")
+                
+                time.sleep(self.check_interval)
+                
+        except KeyboardInterrupt:
+            self.logger.info("Watcher stopped by user")
+        finally:
+            self.running = False
+    
+    def run_watchdog(self):
+        """Run in watchdog mode (event-driven)"""
+        self.logger.info("Starting FileSystem Watcher (WATCHDOG MODE)")
+        self.logger.info(f"Vault path: {self.vault_path.absolute()}")
+        self.running = True
+        
+        try:
+            inbox = self.vault_path / 'Inbox'
+            inbox.mkdir(parents=True, exist_ok=True)
+            
+            event_handler = WatchdogHandler(self.drop_handler)
+            observer = Observer()
+            observer.schedule(event_handler, str(inbox), recursive=False)
+            observer.start()
+            
+            self.logger.info("Watchdog observer started")
+            
+            while self.running:
+                time.sleep(1)
+                
+        except KeyboardInterrupt:
+            self.logger.info("Watcher stopped by user")
+            observer.stop()
+        except Exception as e:
+            self.logger.error(f"Watchdog error: {e}")
+            self.logger.info("Falling back to polling mode")
+            self.run_polling()
+        finally:
+            self.running = False
+    
+    def run(self):
+        """Start the watcher"""
+        if WATCHDOG_AVAILABLE:
+            self.run_watchdog()
+        else:
+            self.run_polling()
+    
+    def stop(self):
+        """Stop the watcher"""
+        self.running = False
+
+
+def main():
+    import argparse
+    
+    parser = argparse.ArgumentParser(description='AI Employee File System Watcher')
+    parser.add_argument(
+        '--vault-path', 
+        type=str,
+        default=os.environ.get('VAULT_PATH', '.'),
+        help='Path to Obsidian vault (default: current directory or VAULT_PATH env)'
+    )
+    parser.add_argument(
+        '--interval',
+        type=int,
+        default=5,
+        help='Check interval in seconds (polling mode only, default: 5)'
+    )
+    parser.add_argument(
+        '--once',
+        action='store_true',
+        help='Check once and exit (for testing)'
+    )
+    
+    args = parser.parse_args()
+    
+    vault_path = Path(args.vault_path).absolute()
+    
+    if not vault_path.exists():
+        print(f"Error: Vault path does not exist: {vault_path}")
+        sys.exit(1)
+    
+    watcher = FileSystemWatcher(str(vault_path), args.interval)
+    
+    if args.once:
+        # Test mode - check once and process files
+        handler = DropFolderHandler(vault_path)
+        files = handler._get_inbox_files() if hasattr(handler, '_get_inbox_files') else watcher._get_inbox_files()
+        print(f"Found {len(files)} files in Inbox")
+        processed = 0
+        for f in files:
+            print(f"  - {f.name}")
+            result = handler.create_action_file(f)
+            if result:
+                print(f"    -> Created: {result.name}")
+                processed += 1
+        print(f"Processed: {processed} file(s)")
+    else:
+        # Run continuously
+        try:
+            watcher.run()
+        except KeyboardInterrupt:
+            print("\nWatcher stopped")
+
+
+if __name__ == '__main__':
+    main()

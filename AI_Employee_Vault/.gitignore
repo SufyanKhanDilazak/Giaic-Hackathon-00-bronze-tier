@@ -1,0 +1,63 @@
+# AI Employee Vault - Git Ignore
+
+# Environment variables (NEVER commit these)
+.env
+.env.local
+.env.*.local
+
+# Logs
+Logs/*.log
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+venv/
+env/
+ENV/
+.venv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Ralph Wiggum state
+.claude/ralph_state.json
+
+# Temporary files
+*.tmp
+*.temp
+
+# Approved/Rejected (contain sensitive decisions)
+Approved/
+Rejected/
+
+# In_Progress (active work)
+In_Progress/

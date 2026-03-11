@@ -1,0 +1,1 @@
+---& echo type: approval_request& echo action: payment& echo amount: 500.00& echo reason: Payment request& echo created: 2026-03-09& echo status: pending& echo ---& echo # Payment Approval Request 
